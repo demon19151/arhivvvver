@@ -19,6 +19,32 @@ npm start
 
 В кабинете арены укажите тот же токен. Не помещайте его в репозиторий. Для локальной проверки API токен можно оставить пустым. `WORKERS=2` разрешает две одновременные операции; по умолчанию используется один рабочий поток, чтобы ограничить расход памяти.
 
+## Запуск на Ubuntu VPS через Docker Compose
+
+В репозитории есть `Dockerfile`, `docker-compose.yml` и безопасный шаблон `.env.example`. После отправки проекта в GitHub подключитесь к серверу и выполните:
+
+```bash
+cd ~/arhivvvver
+git pull --ff-only origin main
+test -f .env || cp .env.example .env
+nano .env
+docker compose up -d --build
+docker compose ps
+docker compose logs -f archiver
+```
+
+В `.env` задайте `HTTP_PORT` (обычно `3000`), по желанию — `ARENA_TOKEN`, и оставьте `WORKERS=1` на небольшом VPS. Если в репозитории нет `.env.example`, его можно создать командой `printf 'HTTP_PORT=3000\nWORKERS=1\n' > .env`.
+
+После запуска откройте `http://АДРЕС_СЕРВЕРА:3000/`, API-проверка: `http://АДРЕС_СЕРВЕРА:3000/v1/health`. Для доступа по домену и HTTPS настройте reverse proxy (например, Nginx + Certbot) на порт 3000; сам Compose публикует HTTP-порт сервиса. Не открывайте `3000/tcp` наружу, если используете reverse proxy.
+
+Полезные команды:
+
+```bash
+docker compose logs -f archiver   # журнал
+docker compose restart archiver   # перезапуск
+docker compose down               # остановка
+```
+
 ## API v1
 
 Запросы и ответы сжатия/распаковки — только сырые байты `application/octet-stream`:

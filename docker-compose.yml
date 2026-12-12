@@ -1,0 +1,14 @@
+services:
+  archiver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: svoi-arhivator
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: "production"
+      PORT: "3000"
+      WORKERS: "${WORKERS:-1}"
+      ARENA_TOKEN: "${ARENA_TOKEN:-}"

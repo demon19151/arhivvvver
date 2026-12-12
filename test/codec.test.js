@@ -3,6 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 const { compressBuffer, decompressBuffer, inspectArchive } = require('../codec');
 
 function roundTrip(input) {
@@ -58,4 +61,67 @@ test('некорректный архив отклоняется', () => {
   const archive = compressBuffer(Buffer.from('контрольная сумма'));
   archive[archive.length - 1] ^= 1;
   assert.throws(() => decompressBuffer(archive), { code: 'bad_archive' });
+});
+
+test('веб-страница собирает один архив для нескольких файлов', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(script, 'Веб-страница должна содержать клиентский скрипт.');
+  assert.match(script, /buildMultiFileBundle\(files\)/);
+  assert.match(script, /архив-\$\{files\.length\}-файлов\.sarc/);
+
+  const elements = new Map();
+  const document = {
+    getElementById(id) {
+      if (!elements.has(id)) {
+        elements.set(id, {
+          files: [],
+          addEventListener() {},
+          classList: { add() {}, remove() {} },
+        });
+      }
+      return elements.get(id);
+    },
+  };
+  const context = vm.createContext({
+    document,
+    Blob,
+    File,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    DataView,
+    Array,
+    Error,
+    Math,
+    Number,
+    String,
+    setTimeout,
+    URL,
+  });
+  vm.runInContext(`${script}\nglobalThis.__codecTest = { buildMultiFileBundle, unpackMultiFileBundle };`, context);
+  const files = [
+    new File([Buffer.from('первый файл\0с бинарными данными')], 'первая.txt'),
+    new File([randomBytes(257)], 'вторая.bin'),
+    new File([Buffer.from('third repeated '.repeat(80))], 'third.csv'),
+  ];
+  const bundle = context.__codecTest.buildMultiFileBundle(files);
+  const restored = await context.__codecTest.unpackMultiFileBundle(bundle);
+  assert.equal(restored.length, files.length);
+  for (let index = 0; index < files.length; index++) {
+    assert.equal(restored[index].name, files[index].name);
+    assert.deepEqual(Buffer.from(await restored[index].blob.arrayBuffer()), Buffer.from(await files[index].arrayBuffer()));
+  }
+});
+
+test('Docker Compose настроен для production-запуска сервиса', () => {
+  const compose = fs.readFileSync(path.join(__dirname, '..', 'docker-compose.yml'), 'utf8');
+  const dockerfile = fs.readFileSync(path.join(__dirname, '..', 'Dockerfile'), 'utf8');
+  const envExample = fs.readFileSync(path.join(__dirname, '..', '.env.example'), 'utf8');
+  assert.match(compose, /dockerfile:\s*Dockerfile/);
+  assert.match(compose, /restart:\s*unless-stopped/);
+  assert.match(compose, /HTTP_PORT/);
+  assert.match(compose, /ARENA_TOKEN/);
+  assert.match(dockerfile, /CMD \["node", "server\.js"\]/);
+  assert.match(envExample, /HTTP_PORT=3000/);
 });
