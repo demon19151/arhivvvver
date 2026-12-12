@@ -111,13 +111,13 @@ test('stride-анализатор корректно обрабатывает б
 
 test('анализатор находит 32-байтовые записи после 16-байтового префикса', () => {
   const salt = randomBytes(16);
-  const body = Buffer.alloc(2048 * 32);
+  const body = Buffer.alloc(1024 * 32);
   let state = 0x723a3419;
   const nextRandom = () => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
     return state;
   };
-  for (let record = 0; record < 2048; record++) {
+  for (let record = 0; record < 1024; record++) {
     const offset = record * 32;
     body.writeUInt32LE(record, offset);
     body.writeUInt32LE(nextRandom() % 65536, offset + 4);

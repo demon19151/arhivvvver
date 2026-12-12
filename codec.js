@@ -1173,7 +1173,7 @@ function compressBuffer(input) {
     }
     return shannonEntropy(counts, samples);
   })();
-  const highEntropyInput = rawEntropy >= 7.75;
+  const highEntropyInput = rawEntropy >= 7.9;
 
   if (isSparseFriendly(source)) {
     {
@@ -1332,7 +1332,11 @@ function compressBuffer(input) {
   }
 
   if (source.length <= 1024 * 1024 && stridePredictors.length) {
-    for (const predictor of stridePredictors.slice(0, 2)) {
+    const lzhPredictors = stridePredictors
+      .filter((predictor) => [2, 5, 6].includes(predictor.mode))
+      .sort((a, b) => b.improvement - a.improvement)
+      .slice(0, 3);
+    for (const predictor of lzhPredictors) {
       try {
         const transformed = applyStridePredictor(source, predictor.stride, predictor.mode, false, predictor.phase || 0);
         const lzh = compressLzh(transformed);
