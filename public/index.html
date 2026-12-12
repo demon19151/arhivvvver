@@ -191,7 +191,7 @@
       const dataBytes = files.reduce((sum, file) => sum + file.size, 0);
       const metadataBytes = names.reduce((sum, name) => sum + 8 + name.length, 0);
       const totalSize = MULTI_HEADER_SIZE + metadataBytes + dataBytes;
-      if (dataBytes > MAX_BATCH_BYTES || totalSize > 0xffffffff) {
+      if (dataBytes > MAX_BATCH_BYTES || totalSize > MAX_BATCH_BYTES || totalSize > 0xffffffff) {
         throw new Error(`Общий размер выбранных файлов не должен превышать ${formatSize(MAX_BATCH_BYTES)}.`);
       }
       const header = new Uint8Array(MULTI_HEADER_SIZE);
@@ -211,8 +211,10 @@
     }
 
     async function unpackMultiFileBundle(blob) {
+      const prefix = new Uint8Array(await blob.slice(0, MULTI_MAGIC.length).arrayBuffer());
+      if (prefix.length !== MULTI_MAGIC.length || !MULTI_MAGIC.every((value, index) => prefix[index] === value)) return null;
       const bytes = new Uint8Array(await blob.arrayBuffer());
-      if (bytes.length < MULTI_HEADER_SIZE || !MULTI_MAGIC.every((value, index) => bytes[index] === value)) return null;
+      if (bytes.length < MULTI_HEADER_SIZE) throw new Error('Обрезан заголовок многофайлового контейнера.');
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       if (bytes[8] !== MULTI_VERSION || bytes[9] !== 0 || bytes[10] !== 0 || bytes[11] !== 0) throw new Error('Неподдерживаемая версия многофайлового контейнера.');
       const count = view.getUint32(12, true);

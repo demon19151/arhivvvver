@@ -13,12 +13,15 @@ const HEADER_SIZE = 16;
 const CODEC_RAW = 0;
 const CODEC_BROTLI = 1;
 const CODEC_LZH = 2;
+const CODEC_BROTLI_STRIDE = 3;
+const CODEC_BROTLI_SPARSE = 4;
+const CODEC_BLOCK_DICTIONARY = 5;
 const FLAG_BMP_DELTA = 1;
 const FLAG_BYTE_DELTA = 2;
 const FLAG_BYTE_XOR = 4;
 const KNOWN_FLAGS = FLAG_BMP_DELTA | FLAG_BYTE_DELTA | FLAG_BYTE_XOR;
 const SHORT_RAW_MARKER = 0xff;
-const MAX_OUTPUT_SIZE = 110 * 1024 * 1024;
+const MAX_OUTPUT_SIZE = 100 * 1024 * 1024;
 // The LZ distance is stored in two bytes, so the representable window is
 // 65,536 bytes (the encoded distance is distance - 1).
 const WINDOW_SIZE = 1 << 16;
@@ -106,6 +109,9 @@ function inspectArchive(archive) {
   if (archive[7] !== 0 || (archive[6] & ~KNOWN_FLAGS) !== 0) {
     throw new ArchiveError('В архиве указаны неизвестные параметры.');
   }
+  if (![CODEC_RAW, CODEC_BROTLI, CODEC_LZH, CODEC_BROTLI_STRIDE, CODEC_BROTLI_SPARSE, CODEC_BLOCK_DICTIONARY].includes(archive[5])) {
+    throw new ArchiveError('Неизвестный алгоритм архива.');
+  }
   if (archive[6] && (archive[6] & (archive[6] - 1))) {
     throw new ArchiveError('В архиве указано несколько несовместимых фильтров.');
   }
@@ -186,6 +192,265 @@ function applyByteXor(data, reverse) {
     for (let i = out.length - 1; i >= 1; i--) out[i] ^= out[i - 1];
   }
   return out;
+}
+
+function applyStridePredictor(data, stride, mode, reverse, phase = 0) {
+  const out = Buffer.from(data);
+  if (mode >= 2) {
+    if (!Number.isSafeInteger(phase) || phase < 0 || phase >= stride || phase > data.length) throw new ArchiveError('Некорректное смещение stride-предиктора.');
+    const tailLength = data.length - phase;
+    const blockLengths = Array.from({ length: stride }, (_, column) => Math.max(0, Math.floor((tailLength - 1 - column) / stride) + 1));
+    const blockStarts = new Uint32Array(stride);
+    let total = 0;
+    for (let column = 0; column < stride; column++) {
+      blockStarts[column] = total;
+      total += blockLengths[column];
+    }
+
+    if (reverse && mode >= 3) {
+      for (let column = 0; column < stride; column++) {
+        const start = phase + blockStarts[column];
+        const end = start + blockLengths[column];
+        if (mode === 3) {
+          for (let i = start + 1; i < end; i++) out[i] = (out[i] + out[i - 1]) & 0xff;
+        } else if (mode === 4) {
+          for (let i = start + 1; i < end; i++) out[i] ^= out[i - 1];
+        } else {
+          throw new ArchiveError('Неизвестный режим stride-предиктора.');
+        }
+      }
+    }
+
+    const restored = Buffer.allocUnsafe(data.length);
+    let cursor = phase;
+    if (!reverse) {
+      data.copy(out, 0, 0, phase);
+      for (let column = 0; column < stride; column++) {
+        const start = phase + blockStarts[column];
+        const end = start + blockLengths[column];
+        for (let row = 0; row < blockLengths[column]; row++) out[cursor++] = data[phase + row * stride + column];
+        if (mode === 3) {
+          for (let i = end - 1; i > start; i--) out[i] = (out[i] - out[i - 1]) & 0xff;
+        } else if (mode === 4) {
+          for (let i = end - 1; i > start; i--) out[i] ^= out[i - 1];
+        }
+      }
+      return out;
+    }
+
+    data.copy(restored, 0, 0, phase);
+    for (let column = 0; column < stride; column++) {
+      for (let row = 0; row < blockLengths[column]; row++) restored[phase + row * stride + column] = out[cursor++];
+    }
+    return restored;
+  }
+  if (mode === 0) {
+    if (reverse) {
+      for (let i = stride; i < out.length; i++) out[i] = (out[i] + out[i - stride]) & 0xff;
+    } else {
+      for (let i = out.length - 1; i >= stride; i--) out[i] = (out[i] - out[i - stride]) & 0xff;
+    }
+  } else if (mode === 1) {
+    if (reverse) {
+      for (let i = stride; i < out.length; i++) out[i] ^= out[i - stride];
+    } else {
+      for (let i = out.length - 1; i >= stride; i--) out[i] ^= out[i - stride];
+    }
+  } else {
+    throw new ArchiveError('Неизвестный режим stride-предиктора.');
+  }
+  return out;
+}
+
+function shannonEntropy(counts, total) {
+  let entropy = 0;
+  for (let i = 0; i < counts.length; i++) {
+    const count = counts[i];
+    if (count) {
+      const probability = count / total;
+      entropy -= probability * Math.log2(probability);
+    }
+  }
+  return entropy;
+}
+
+const STRIDE_CANDIDATES = [
+  2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40,
+  48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+  384, 448, 512, 640, 768, 1024, 1536, 2048, 3072, 4096,
+];
+
+function findStridePredictors(data) {
+  if (data.length < 4096) return [];
+  const sampleCount = Math.min(4096, data.length - 4096);
+  const rawCounts = new Uint32Array(256);
+  const samplesByStride = new Map();
+  for (let sample = 0; sample < sampleCount; sample++) {
+    const position = Math.floor((sample + 0.5) * data.length / sampleCount);
+    rawCounts[data[position]]++;
+  }
+  for (const stride of STRIDE_CANDIDATES) {
+    if (stride * 2 >= data.length) continue;
+    const deltaCounts = new Uint32Array(256);
+    const xorCounts = new Uint32Array(256);
+    let rawCount = 0;
+    for (let sample = 0; sample < sampleCount; sample++) {
+      const position = stride + Math.floor((sample + 0.5) * (data.length - stride) / sampleCount);
+      const current = data[position];
+      const previous = data[position - stride];
+      deltaCounts[(current - previous) & 0xff]++;
+      xorCounts[current ^ previous]++;
+      rawCount++;
+    }
+    samplesByStride.set(stride, { deltaCounts, xorCounts, rawCount });
+  }
+  const rawEntropy = shannonEntropy(rawCounts, sampleCount);
+  if (!Number.isFinite(rawEntropy)) return [];
+  const candidates = [];
+  for (const [stride, sample] of samplesByStride) {
+    for (const [mode, counts] of [[0, sample.deltaCounts], [1, sample.xorCounts]]) {
+      const entropy = shannonEntropy(counts, sample.rawCount);
+      const improvement = rawEntropy - entropy;
+      if (improvement >= 0.12) candidates.push({ stride, mode, entropy, improvement });
+    }
+  }
+  candidates.sort((a, b) => b.improvement - a.improvement || a.stride - b.stride || a.mode - b.mode);
+  const selected = [];
+  for (const candidate of candidates) {
+    if (selected.some((entry) => entry.stride === candidate.stride || Math.abs(entry.stride - candidate.stride) < 2)) continue;
+    selected.push(candidate);
+    if (selected.length === 2) break;
+  }
+  return selected;
+}
+
+function findShuffleStrides(data) {
+  if (data.length < 8192) return [];
+  const rawSampleCount = Math.min(8192, data.length);
+  const rawCounts = new Uint32Array(256);
+  for (let sample = 0; sample < rawSampleCount; sample++) {
+    const position = Math.floor((sample + 0.5) * data.length / rawSampleCount);
+    rawCounts[data[position]]++;
+  }
+  const rawEntropy = shannonEntropy(rawCounts, rawSampleCount);
+  const candidates = [];
+  for (const stride of STRIDE_CANDIDATES) {
+    if (stride > 256 || stride * 2 >= data.length) continue;
+    const rowCount = Math.min(2048, Math.floor(data.length / stride));
+    if (rowCount < 32) continue;
+    const frequencies = new Uint16Array(stride * 256);
+    for (let row = 0; row < rowCount; row++) {
+      const rowPosition = Math.floor((row + 0.5) * Math.floor(data.length / stride) / rowCount) * stride;
+      for (let column = 0; column < stride && rowPosition + column < data.length; column++) {
+        frequencies[column * 256 + data[rowPosition + column]]++;
+      }
+    }
+    let weightedEntropy = 0;
+    let observations = 0;
+    for (let column = 0; column < stride; column++) {
+      const base = column * 256;
+      let distinct = 0;
+      for (let value = 0; value < 256; value++) if (frequencies[base + value]) distinct++;
+      const correction = distinct > 1 ? (distinct - 1) / (2 * rowCount * Math.LN2) : 0;
+      const entropy = distinct <= 48
+        ? Math.min(8, shannonEntropy(frequencies.subarray(base, base + 256), rowCount) + correction)
+        : 8;
+      weightedEntropy += entropy * rowCount;
+      observations += rowCount;
+    }
+    const improvement = rawEntropy - weightedEntropy / observations;
+    if (improvement >= 0.2) candidates.push({ stride, mode: 2, improvement });
+  }
+  candidates.sort((a, b) => b.improvement - a.improvement || a.stride - b.stride);
+  const selected = [];
+  for (const candidate of candidates) {
+    if (selected.some((entry) => candidate.stride % entry.stride === 0 || entry.stride % candidate.stride === 0)) continue;
+    selected.push(candidate);
+    if (selected.length === 1) break;
+  }
+  return selected;
+}
+
+function findRecordSizeCandidates(data) {
+  if (data.length < 4096) return [];
+  const maxRecords = 96;
+  const maxSize = Math.min(256, Math.floor(data.length / 24));
+  const candidates = [];
+  for (let recordSize = 8; recordSize <= maxSize; recordSize++) {
+    const records = Math.min(maxRecords, Math.floor(data.length / recordSize));
+    if (records < 24) continue;
+    let bestGain = 0;
+    let bestRecordGain = 0;
+    let columnarGain = 0;
+    let bestMode = 3;
+    const recordColumn = [];
+    let bestColumn = -1;
+    const samples = new Uint16Array(records);
+    for (let record = 0; record < records; record++) {
+      samples[record] = Math.floor((record + 0.5) * Math.floor(data.length / recordSize) / records);
+    }
+    for (let column = 0; column < recordSize; column++) {
+      const counts = new Uint16Array(256);
+      for (let record = 0; record < records; record++) {
+        const position = samples[record] * recordSize + column;
+        if (position < data.length) counts[data[position]]++;
+      }
+      let distinct = 0;
+      for (let value = 0; value < 256; value++) if (counts[value]) distinct++;
+      const deltaCounts = new Uint16Array(256);
+      const xorCounts = new Uint16Array(256);
+      for (let record = 0; record < records; record++) {
+        const current = data[samples[record] * recordSize + column];
+        const previousPosition = samples[record] * recordSize + column - recordSize;
+        if (previousPosition < 0) continue;
+        const previous = data[previousPosition];
+        deltaCounts[(current - previous) & 0xff]++;
+        xorCounts[current ^ previous]++;
+      }
+      const deltaEntropy = shannonEntropy(deltaCounts, records);
+      const xorEntropy = shannonEntropy(xorCounts, records);
+      const deltaGain = Math.max(0, 8 - deltaEntropy);
+      const xorGain = Math.max(0, 8 - xorEntropy);
+      recordColumn.push({ column, deltaGain, xorGain });
+      let columnGain = 0;
+      if (distinct <= 48) {
+        const entropy = shannonEntropy(counts, records);
+        const correctedEntropy = Math.min(8, entropy + (distinct - 1) / (2 * records * Math.LN2));
+        columnGain = 8 - correctedEntropy;
+        columnarGain += columnGain;
+      }
+      const gain = Math.max(columnGain, deltaGain, xorGain);
+      if (gain > bestGain) {
+        bestGain = gain;
+        bestColumn = column;
+        bestMode = deltaGain >= xorGain ? 3 : 4;
+      }
+      if (Math.max(deltaGain, xorGain) > bestRecordGain) bestRecordGain = Math.max(deltaGain, xorGain);
+    }
+    let adjacentRecordGain = 0;
+    for (let column = 0; column + 1 < recordSize; column++) {
+      const current = recordColumn[column];
+      const next = recordColumn[column + 1];
+      adjacentRecordGain += Math.max(current.deltaGain, current.xorGain, next.deltaGain, next.xorGain);
+    }
+    const selectedMode = columnarGain > Math.max(bestGain, adjacentRecordGain) * 1.12 ? 2 : bestMode;
+    const selectedGain = Math.max(bestGain, selectedMode === 2 ? columnarGain : bestRecordGain);
+    if (selectedGain / recordSize >= 0.035) {
+      candidates.push({ stride: recordSize, mode: selectedMode, improvement: selectedGain / recordSize, record: true, column: bestColumn });
+    }
+  }
+  candidates.sort((a, b) => b.improvement - a.improvement || a.stride - b.stride);
+  const bestImprovement = candidates[0]?.improvement || 0;
+  const selected = [];
+  for (const candidate of candidates) {
+    // Prefer the smallest row width that retains most of the entropy gain;
+    // larger multiples often alias several fields together and overfit a sample.
+    if (candidate.improvement < bestImprovement * 0.88) continue;
+    if (selected.some((entry) => candidate.stride % entry.stride === 0 || entry.stride % candidate.stride === 0)) continue;
+    selected.push(candidate);
+    if (selected.length === 2) break;
+  }
+  return selected;
 }
 
 function predictorLooksPromising(data) {
@@ -390,6 +655,239 @@ function createCodeLengths(frequencies) {
   }
   if (index !== leaves.length) throw new Error('Некорректное дерево Хаффмана.');
   return lengths;
+}
+
+function makeSparseZeroStream(data) {
+  let nonZeroCount = 0;
+  for (let i = 0; i < data.length; i++) if (data[i] !== 0) nonZeroCount++;
+  if (nonZeroCount * 2 > data.length) return null;
+  let encodedLength = 0;
+  let zeroRun = 0;
+  for (let i = 0; i < data.length; i++) {
+    if (data[i] === 0) {
+      zeroRun++;
+      continue;
+    }
+    let remaining = zeroRun;
+    do {
+      encodedLength++;
+      remaining >>>= 7;
+    } while (remaining > 0);
+    encodedLength++;
+    zeroRun = 0;
+  }
+  if (encodedLength + HEADER_SIZE >= data.length) return null;
+  const encoded = Buffer.allocUnsafe(encodedLength);
+  let output = 0;
+  zeroRun = 0;
+  for (let i = 0; i < data.length; i++) {
+    const value = data[i];
+    if (value === 0) {
+      zeroRun++;
+      continue;
+    }
+    let remaining = zeroRun;
+    while (remaining >= 0x80) {
+      encoded[output++] = (remaining & 0x7f) | 0x80;
+      remaining >>>= 7;
+    }
+    encoded[output++] = remaining;
+    encoded[output++] = value;
+    zeroRun = 0;
+  }
+  return encoded.subarray(0, output);
+}
+
+function isSparseFriendly(data) {
+  if (data.length < 1024) return false;
+  let nonZeroCount = 0;
+  const sampleSize = Math.min(data.length, 65536);
+  const step = Math.max(1, Math.floor(data.length / sampleSize));
+  let samples = 0;
+  for (let position = 0; position < data.length && samples < sampleSize; position += step) {
+    if (data[position] !== 0) nonZeroCount++;
+    samples++;
+  }
+  return nonZeroCount / samples < 0.4;
+}
+
+function restoreSparseZeroStream(encoded, expectedSize) {
+  const output = Buffer.alloc(expectedSize);
+  let encodedPosition = 0;
+  let outputPosition = 0;
+  while (encodedPosition < encoded.length) {
+    let gap = 0;
+    let shift = 0;
+    let complete = false;
+    while (encodedPosition < encoded.length && shift <= 28) {
+      const byte = encoded[encodedPosition++];
+      gap += (byte & 0x7f) * (2 ** shift);
+      if ((byte & 0x80) === 0) {
+        complete = true;
+        break;
+      }
+      shift += 7;
+    }
+    if (!complete || encodedPosition >= encoded.length) throw new ArchiveError('Обрезан поток sparse-кодека.');
+    outputPosition += gap;
+    const value = encoded[encodedPosition++];
+    if (value === 0 || outputPosition >= expectedSize) throw new ArchiveError('Некорректная разреженная запись.');
+    output[outputPosition++] = value;
+  }
+  return output;
+}
+
+const BLOCK_SIZE = 4096;
+
+function hashBlock(data, offset, length) {
+  let hash = 0x811c9dc5;
+  const end = offset + length;
+  for (let i = offset; i < end; i++) hash = Math.imul(hash ^ data[i], 0x01000193) >>> 0;
+  return hash;
+}
+
+function findRepeatedBlocks(data) {
+  if (data.length < 3 * BLOCK_SIZE) return null;
+  const blockCount = Math.floor(data.length / BLOCK_SIZE);
+  const buckets = new Map();
+  const references = new Int32Array(blockCount);
+  references.fill(-1);
+  const repeated = new Uint8Array(blockCount);
+  let duplicateBytes = 0;
+  const fingerprint = (block) => {
+    const offset = block * BLOCK_SIZE;
+    let a = 0x6d2b79f5;
+    let b = 0x1b873593;
+    for (let sample = 0; sample < 32; sample++) {
+      const value = data[offset + sample * 127];
+      a = Math.imul(a ^ value, 0x45d9f3b);
+      b = Math.imul(b ^ (value + sample), 0x119de1f3);
+    }
+    return `${a >>> 0}:${b >>> 0}`;
+  };
+
+  for (let block = 0; block < blockCount; block++) {
+    const offset = block * BLOCK_SIZE;
+    const hash = fingerprint(block);
+    const candidates = buckets.get(hash);
+    let match = -1;
+    if (candidates) {
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const candidate = candidates[i];
+        let same = true;
+        for (let byte = 0; byte < BLOCK_SIZE; byte++) {
+          if (data[candidate * BLOCK_SIZE + byte] !== data[offset + byte]) { same = false; break; }
+        }
+        if (same) { match = candidate; break; }
+      }
+    }
+    if (match >= 0) {
+      references[block] = match;
+      repeated[block] = 1;
+      duplicateBytes += BLOCK_SIZE;
+    } else {
+      if (candidates) candidates.push(block);
+      else buckets.set(hash, [block]);
+    }
+  }
+
+  if (duplicateBytes < 2 * BLOCK_SIZE) return null;
+  return { blockCount, references, repeated, duplicateBytes };
+}
+
+function mayContainRepeatedBlocks(data) {
+  if (data.length < 3 * BLOCK_SIZE) return false;
+  const blockCount = Math.floor(data.length / BLOCK_SIZE);
+  const sampleCount = Math.min(96, blockCount);
+  const seen = new Map();
+  for (let sample = 0; sample < sampleCount; sample++) {
+    const block = Math.floor((sample + 0.5) * blockCount / sampleCount);
+    const offset = block * BLOCK_SIZE;
+    let a = 0x6d2b79f5;
+    let b = 0x1b873593;
+    for (let index = 0; index < 32; index++) {
+      const value = data[offset + index * 127];
+      a = Math.imul(a ^ value, 0x45d9f3b);
+      b = Math.imul(b ^ (value + index), 0x119de1f3);
+    }
+    const hash = `${a >>> 0}:${b >>> 0}`;
+    const previous = seen.get(hash);
+    if (previous !== undefined) {
+      let same = true;
+      const left = previous * BLOCK_SIZE;
+      const right = block * BLOCK_SIZE;
+      const firstHash = hashBlock(data, left, BLOCK_SIZE);
+      const secondHash = hashBlock(data, right, BLOCK_SIZE);
+      if (firstHash !== secondHash) same = false;
+      if (same) for (let byte = 0; byte < BLOCK_SIZE; byte++) {
+        if (data[left + byte] !== data[right + byte]) { same = false; break; }
+      }
+      if (same) return true;
+    } else {
+      seen.set(hash, block);
+    }
+  }
+  return false;
+}
+
+function encodeBlockDictionary(data, index) {
+  const tailLength = data.length - index.blockCount * BLOCK_SIZE;
+  let uniqueBlocks = 0;
+  for (let block = 0; block < index.blockCount; block++) if (index.references[block] < 0) uniqueBlocks++;
+  const outputLength = 8 + index.blockCount * 4 + uniqueBlocks * BLOCK_SIZE + tailLength;
+  const output = Buffer.allocUnsafe(outputLength);
+  output.writeUInt32LE(BLOCK_SIZE, 0);
+  output.writeUInt32LE(index.blockCount, 4);
+  let offset = 8;
+  for (let block = 0; block < index.blockCount; block++) {
+    output.writeInt32LE(index.references[block], offset);
+    offset += 4;
+  }
+  for (let block = 0; block < index.blockCount; block++) {
+    if (index.references[block] < 0) {
+      const sourceOffset = block * BLOCK_SIZE;
+      data.copy(output, offset, sourceOffset, sourceOffset + BLOCK_SIZE);
+      offset += BLOCK_SIZE;
+    }
+  }
+  data.copy(output, offset, index.blockCount * BLOCK_SIZE);
+  return output.subarray(0, offset + tailLength);
+}
+
+function decodeBlockDictionary(encoded, expectedSize) {
+  if (encoded.length < 8) throw new ArchiveError('Обрезан заголовок словаря блоков.');
+  const blockSize = encoded.readUInt32LE(0);
+  const blockCount = encoded.readUInt32LE(4);
+  if (blockSize !== BLOCK_SIZE || blockCount !== Math.floor(expectedSize / blockSize) || blockCount > 30000) {
+    throw new ArchiveError('Некорректные параметры словаря блоков.');
+  }
+  const tableEnd = 8 + blockCount * 4;
+  if (tableEnd > encoded.length) throw new ArchiveError('Обрезана таблица словаря блоков.');
+  const references = new Int32Array(blockCount);
+  let uniqueCount = 0;
+  for (let block = 0; block < blockCount; block++) {
+    const reference = encoded.readInt32LE(8 + block * 4);
+    if (reference < -1 || reference >= block) throw new ArchiveError('Некорректная ссылка в словаре блоков.');
+    references[block] = reference;
+    if (reference === -1) uniqueCount++;
+  }
+  const tailLength = expectedSize - blockCount * blockSize;
+  const expectedEncodedLength = tableEnd + uniqueCount * blockSize + tailLength;
+  if (encoded.length !== expectedEncodedLength) throw new ArchiveError('Размер словаря блоков не совпадает с заголовком.');
+  const output = Buffer.allocUnsafe(expectedSize);
+  let dataOffset = tableEnd;
+  for (let block = 0; block < blockCount; block++) {
+    const targetOffset = block * blockSize;
+    const reference = references[block];
+    if (reference >= 0) {
+      output.copy(output, targetOffset, reference * blockSize, (reference + 1) * blockSize);
+    } else {
+      encoded.copy(output, targetOffset, dataOffset, dataOffset + blockSize);
+      dataOffset += blockSize;
+    }
+  }
+  encoded.copy(output, blockCount * blockSize, dataOffset);
+  return output;
 }
 
 function makeCanonicalCodes(lengths) {
@@ -607,7 +1105,7 @@ function compressBuffer(input) {
     const candidateLength = HEADER_SIZE + payload.length;
     if (candidateLength >= bestLength) return;
     best = makeArchive(source, codec, flags, payload, checksum);
-    bestLength = best.length;
+    bestLength = candidateLength;
   }
 
   const mode = isTextLike(source) ? zlibConstants.BROTLI_MODE_TEXT : zlibConstants.BROTLI_MODE_GENERIC;
@@ -618,23 +1116,38 @@ function compressBuffer(input) {
     [zlibConstants.BROTLI_PARAM_SIZE_HINT]: source.length,
   };
 
-  let brotliLength = 0;
+  if (isSparseFriendly(source)) {
+    {
+      const sparse = makeSparseZeroStream(source);
+      if (sparse) {
+        const compressed = brotliCompressSync(sparse, { params: qualityParams });
+        consider(CODEC_BROTLI_SPARSE, 0, compressed);
+      }
+    }
+  }
+
   {
     const brotli = brotliCompressSync(source, { params: qualityParams });
-    brotliLength = brotli.length;
     consider(CODEC_BROTLI, 0, brotli);
   }
 
   // Quality 10/11 is much slower on high-entropy input.  Try it only when
   // the fast candidate has already shown useful structure.
-  const hasRoomForHighQuality = brotliLength + HEADER_SIZE + 32 < source.length * 0.99
-    || (source.length < 256 * 1024 && brotliLength + HEADER_SIZE + 32 < source.length * 0.999);
-  if (hasRoomForHighQuality) {
-    {
-      const highQuality = brotliCompressSync(source, {
-        params: { ...qualityParams, [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
-      });
-      consider(CODEC_BROTLI, 0, highQuality);
+  const hasRoomForHighQuality = bestLength + 32 < source.length * 0.99
+    || (source.length < 256 * 1024 && bestLength + 32 < source.length * 0.999);
+  if (hasRoomForHighQuality && !isSparseFriendly(source)) {
+    const highQuality = brotliCompressSync(source, {
+      params: { ...qualityParams, [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
+    });
+    consider(CODEC_BROTLI, 0, highQuality);
+  }
+
+  if (mayContainRepeatedBlocks(source)) {
+    const repeatedBlocks = findRepeatedBlocks(source);
+    if (repeatedBlocks) {
+      const encodedDictionary = encodeBlockDictionary(source, repeatedBlocks);
+      const compressedDictionary = brotliCompressSync(encodedDictionary, { params: qualityParams });
+      consider(CODEC_BLOCK_DICTIONARY, 0, compressedDictionary);
     }
   }
 
@@ -659,10 +1172,39 @@ function compressBuffer(input) {
     }
   }
 
+  const isWaveData = source.length > 44
+    && source.toString('ascii', 0, 4) === 'RIFF'
+    && source.toString('ascii', 8, 12) === 'WAVE';
+  const stridePredictors = [
+    ...findStridePredictors(source).map((candidate) => ({ ...candidate, phase: 0 })),
+    ...(isWaveData ? [] : findShuffleStrides(source)).map((candidate) => ({ ...candidate, phase: 0 })),
+    ...findRecordSizeCandidates(source).map((candidate) => ({ ...candidate, phase: 0 })),
+  ];
+  if (!isWaveData && source.length > 4096 + 16 * 24) {
+    for (const candidate of findRecordSizeCandidates(source.subarray(16))) {
+      if (candidate.stride > 16) stridePredictors.push({ ...candidate, phase: 16 });
+    }
+  }
+  for (const predictor of stridePredictors) {
+    const transformed = applyStridePredictor(source, predictor.stride, predictor.mode, false, predictor.phase || 0);
+    const compressed = brotliCompressSync(transformed, { params: qualityParams });
+    // Keep predictor parameters outside the Brotli stream until it wins.
+    const candidateLength = HEADER_SIZE + 5 + compressed.length;
+    if (candidateLength < bestLength) {
+      const payload = Buffer.allocUnsafe(5 + compressed.length);
+      payload.writeUInt16LE(predictor.stride, 0);
+      payload[2] = predictor.mode;
+      payload.writeUInt16LE(predictor.phase || 0, 3);
+      compressed.copy(payload, 5);
+      best = makeArchive(source, CODEC_BROTLI_STRIDE, 0, payload, checksum);
+      bestLength = candidateLength;
+    }
+  }
+
   // Keep the custom candidate on small and medium files.  On very large
   // inputs its extra token stream would need a second large allocation while
   // Brotli already handles the main candidates efficiently.
-  if (source.length <= 32 * 1024 * 1024) {
+  if (source.length <= 8 * 1024 * 1024) {
     try {
       const lzh = compressLzh(source);
       if (lzh) {
@@ -681,27 +1223,56 @@ function decompressBuffer(archiveInput) {
   const meta = inspectArchive(archive);
   if (meta.codec === CODEC_RAW) {
     if (meta.flags !== 0 || meta.payload.length !== meta.size) throw new ArchiveError('Некорректный несжатый архив.');
-    if (meta.short) return verifyChecksum(Buffer.from(meta.payload), meta.crc);
     return verifyChecksum(Buffer.from(meta.payload), meta.crc);
   }
 
   let output;
-  if (meta.codec === CODEC_BROTLI) {
-    if (meta.payload.length === 0) throw new ArchiveError('Пустой поток Brotli.');
+  if (meta.codec === CODEC_BROTLI || meta.codec === CODEC_BROTLI_STRIDE || meta.codec === CODEC_BROTLI_SPARSE || meta.codec === CODEC_BLOCK_DICTIONARY) {
+    if (meta.codec === CODEC_BROTLI_SPARSE && meta.flags !== 0) throw new ArchiveError('Недопустимые флаги sparse-кодека.');
+    let compressedPayload = meta.payload;
+    let stride = 0;
+    let strideMode = 0;
+    let stridePhase = 0;
+    if (meta.codec === CODEC_BROTLI_STRIDE) {
+      if (meta.flags !== 0 || compressedPayload.length < 6) throw new ArchiveError('Повреждены параметры stride-предиктора.');
+      stride = compressedPayload.readUInt16LE(0);
+      strideMode = compressedPayload[2];
+      stridePhase = compressedPayload.readUInt16LE(3);
+      compressedPayload = compressedPayload.subarray(5);
+      if (stride === 0 || stride >= meta.size || stridePhase >= stride || strideMode > 4) throw new ArchiveError('Некорректные параметры stride-предиктора.');
+    }
+    if (compressedPayload.length === 0) throw new ArchiveError('Пустой поток Brotli.');
     try {
-      output = brotliDecompressSync(meta.payload, { maxOutputLength: MAX_OUTPUT_SIZE });
+      const maxIntermediateSize = meta.codec === CODEC_BLOCK_DICTIONARY
+        ? MAX_OUTPUT_SIZE + Math.ceil(MAX_OUTPUT_SIZE / BLOCK_SIZE) * 4 + 16
+        : MAX_OUTPUT_SIZE;
+      output = brotliDecompressSync(compressedPayload, { maxOutputLength: maxIntermediateSize });
     } catch {
       throw new ArchiveError('Не удалось распаковать поток Brotli.');
     }
-    if (output.length !== meta.size) throw new ArchiveError('Распакованный размер не совпадает с заголовком.');
-    if (meta.flags & FLAG_BMP_DELTA) {
+    if (meta.codec === CODEC_BROTLI_SPARSE) {
+      if (meta.flags !== 0) throw new ArchiveError('Недопустимые флаги sparse-кодека.');
+      output = restoreSparseZeroStream(output, meta.size);
+    } else if (meta.codec === CODEC_BLOCK_DICTIONARY) {
+      if (meta.flags !== 0) throw new ArchiveError('Недопустимые флаги словаря блоков.');
+      if (output.length > MAX_OUTPUT_SIZE * 2) throw new ArchiveError('Словарь блоков превышает допустимый промежуточный размер.');
+      output = decodeBlockDictionary(output, meta.size);
+    } else if (meta.codec === CODEC_BROTLI_STRIDE) {
+      if (output.length !== meta.size) throw new ArchiveError('Распакованный размер не совпадает с заголовком.');
+      output = applyStridePredictor(output, stride, strideMode, true, stridePhase);
+    } else if (meta.flags & FLAG_BMP_DELTA) {
+      if (output.length !== meta.size) throw new ArchiveError('Распакованный размер не совпадает с заголовком.');
       const layout = findBmpLayout(output);
       if (!layout) throw new ArchiveError('Не удалось применить BMP-фильтр.');
       output = applyBmpDelta(output, layout, true);
     } else if (meta.flags & FLAG_BYTE_DELTA) {
+      if (output.length !== meta.size) throw new ArchiveError('Распакованный размер не совпадает с заголовком.');
       output = applyByteDelta(output, true);
     } else if (meta.flags & FLAG_BYTE_XOR) {
+      if (output.length !== meta.size) throw new ArchiveError('Распакованный размер не совпадает с заголовком.');
       output = applyByteXor(output, true);
+    } else {
+      if (output.length !== meta.size) throw new ArchiveError('Распакованный размер не совпадает с заголовком.');
     }
   } else if (meta.codec === CODEC_LZH) {
     if (meta.flags !== 0) throw new ArchiveError('Недопустимый фильтр для LZ-Huffman.');
@@ -727,4 +1298,13 @@ module.exports = {
   decompressBuffer,
   inspectArchive,
   createRandomBytes,
+  findStridePredictors,
+  findShuffleStrides,
+  findRecordSizeCandidates,
+  applyStridePredictor,
+  makeSparseZeroStream,
+  restoreSparseZeroStream,
+  findRepeatedBlocks,
+  encodeBlockDictionary,
+  decodeBlockDictionary,
 };

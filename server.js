@@ -7,7 +7,7 @@ const { Worker } = require('node:worker_threads');
 const { timingSafeEqual } = require('node:crypto');
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
-const MAX_BODY_BYTES = 110 * 1024 * 1024;
+const MAX_BODY_BYTES = 100 * 1024 * 1024;
 const WORKER_COUNT = Math.max(1, Math.min(2, Number.parseInt(process.env.WORKERS || '1', 10) || 1));
 const TOKEN = process.env.ARENA_TOKEN || '';
 

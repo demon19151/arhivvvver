@@ -50,10 +50,61 @@ test('разность и XOR-предикторы для бинарных по�
   assert.ok(xorArchive.length < xorPattern.length / 20);
 });
 
+test('транспонирование повторяющихся бинарных записей', () => {
+  const records = Buffer.alloc(2048 * 32);
+  let state = 0x12345678;
+  const nextRandom = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state;
+  };
+  for (let index = 0; index < 2048; index++) {
+    const offset = index * 32;
+    records.writeUInt32LE(index, offset);
+    records.writeUInt32LE(nextRandom(), offset + 4);
+    records.writeUInt16LE(index % 17, offset + 8);
+    records.writeUInt16LE(index % 365, offset + 10);
+    records.writeUInt32LE(1700000000 + index * 60, offset + 12);
+    records.writeUInt32LE(nextRandom() % 1000000, offset + 16);
+    records[offset + 20] = nextRandom() % 6;
+    records[offset + 21] = nextRandom() % 4;
+    records.writeUInt16LE(nextRandom() % 4096, offset + 22);
+    records.writeUInt32LE(nextRandom(), offset + 24);
+    records.writeUInt32LE(index % 10000, offset + 28);
+  }
+  const archive = roundTrip(records);
+  assert.ok(archive.length < records.length * 0.4, `Ожидалось сжатие колонковых записей: ${archive.length}/${records.length}`);
+  assert.ok([2, 3].includes(inspectArchive(archive).codec));
+});
+
+test('stride-предиктор сохраняет произвольную соль перед таблицей записей', () => {
+  const salt = randomBytes(16);
+  const body = Buffer.alloc(1024 * 32);
+  for (let record = 0; record < 1024; record++) {
+    const offset = record * 32;
+    body.writeUInt32LE(record, offset);
+    body.writeUInt32LE((record * 17) % 257, offset + 4);
+    body.writeUInt32LE(Math.floor((record % 1000) * 1.25 * 100), offset + 8);
+    body.writeUInt32LE(1700000000 + record * 60, offset + 12);
+    body.writeUInt32LE((record % 13) * 999, offset + 16);
+    body[offset + 20] = record % 5;
+    body[offset + 21] = (record % 7) << 2;
+  }
+  const source = Buffer.concat([salt, body]);
+  roundTrip(source);
+});
+
 test('случайные байты остаются самодостаточным архивом', () => {
   const source = randomBytes(64 * 1024);
   const archive = roundTrip(source);
   assert.ok(archive.length <= 2 * source.length + 1024);
+});
+
+test('sparse-кодек эффективно хранит нулевой файл с солью в начале', () => {
+  const source = Buffer.alloc(256 * 1024);
+  randomBytes(16).copy(source);
+  const archive = roundTrip(source);
+  assert.ok(archive.length < 256, `Ожидался компактный архив для salt+zeros: ${archive.length} байт`);
+  assert.equal(inspectArchive(archive).codec, 4);
 });
 
 test('некорректный архив отклоняется', () => {
