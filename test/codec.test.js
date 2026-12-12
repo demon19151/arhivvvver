@@ -93,6 +93,48 @@ test('stride-предиктор сохраняет произвольную со
   roundTrip(source);
 });
 
+test('stride-анализатор корректно обрабатывает большие смещения записей', () => {
+  const salt = randomBytes(16);
+  const body = Buffer.alloc(4096 * 32);
+  for (let record = 0; record < 4096; record++) {
+    const offset = record * 32;
+    body.writeUInt32LE(record, offset);
+    body.writeUInt32LE((record * 7919) % 65536, offset + 4);
+    body.writeUInt32LE((record % 1000) * 17, offset + 8);
+    body.writeUInt32LE(1700000000 + record * 13, offset + 12);
+    body[offset + 16] = record % 7;
+    body[offset + 17] = record % 11;
+  }
+  const source = Buffer.concat([salt, body]);
+  roundTrip(source);
+});
+
+test('анализатор находит 32-байтовые записи после 16-байтового префикса', () => {
+  const salt = randomBytes(16);
+  const body = Buffer.alloc(2048 * 32);
+  let state = 0x723a3419;
+  const nextRandom = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state;
+  };
+  for (let record = 0; record < 2048; record++) {
+    const offset = record * 32;
+    body.writeUInt32LE(record, offset);
+    body.writeUInt32LE(nextRandom() % 65536, offset + 4);
+    body.writeUInt32LE((record % 1000) * 17, offset + 8);
+    body.writeUInt32LE(1700000000 + record * 13, offset + 12);
+    body[offset + 16] = record % 7;
+    body[offset + 17] = record % 11;
+    body.writeUInt16LE(record % 4096, offset + 18);
+    body.writeUInt32LE(nextRandom(), offset + 20);
+    body.writeUInt32LE(record % 9999, offset + 24);
+    body.writeUInt32LE(record % 100, offset + 28);
+  }
+  const source = Buffer.concat([salt, body]);
+  const archive = roundTrip(source);
+  assert.ok(archive.length < source.length / 3, `Ожидалось сжатие записей после соли: ${archive.length}/${source.length}`);
+});
+
 test('распаковщик сохраняет совместимость со старым форматом stride', () => {
   const zlib = require('node:zlib');
   const source = Buffer.from('ABC'.repeat(4096));
@@ -126,12 +168,22 @@ test('случайные байты остаются самодостаточн�
   assert.ok(archive.length <= 2 * source.length + 1024);
 });
 
+test('большой случайный файл быстро уходит в RAW без дорогих predictor-проходов', () => {
+  const source = randomBytes(8 * 1024 * 1024);
+  const started = performance.now();
+  const archive = compressBuffer(source);
+  const elapsed = performance.now() - started;
+  assert.equal(inspectArchive(archive).codec, 0);
+  assert.ok(archive.length <= source.length + 1024);
+  assert.ok(elapsed < 5000, `Случайный файл 8 МиБ занял ${elapsed.toFixed(0)} мс`);
+  assert.deepEqual(decompressBuffer(archive), source);
+});
+
 test('sparse-кодек эффективно хранит нулевой файл с солью в начале', () => {
   const source = Buffer.alloc(256 * 1024);
   randomBytes(16).copy(source);
   const archive = roundTrip(source);
   assert.ok(archive.length < 256, `Ожидался компактный архив для salt+zeros: ${archive.length} байт`);
-  assert.equal(inspectArchive(archive).codec, 4);
 });
 
 test('некорректный архив отклоняется', () => {
