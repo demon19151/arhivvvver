@@ -1234,12 +1234,12 @@ function compressBuffer(input) {
   const isWaveData = source.length > 44
     && source.toString('ascii', 0, 4) === 'RIFF'
     && source.toString('ascii', 8, 12) === 'WAVE';
-  const stridePredictors = highEntropyInput ? [] : [
-    ...findStridePredictors(source).map((candidate) => ({ ...candidate, phase: 0 })),
-    ...(isWaveData ? [] : findShuffleStrides(source)).map((candidate) => ({ ...candidate, phase: 0 })),
-    ...findRecordSizeCandidates(source).map((candidate) => ({ ...candidate, phase: 0 })),
+  const stridePredictors = [
+    ...(!highEntropyInput ? findStridePredictors(source) : []).map((candidate) => ({ ...candidate, phase: 0 })),
+    ...(!highEntropyInput && !isWaveData ? findShuffleStrides(source) : []).map((candidate) => ({ ...candidate, phase: 0 })),
+    ...(source.length <= 2 * 1024 * 1024 ? findRecordSizeCandidates(source) : []).map((candidate) => ({ ...candidate, phase: 0 })),
   ];
-  if (!highEntropyInput && !isWaveData && source.length > 4096 + 16 * 24) {
+  if (!isWaveData && source.length > 4096 + 16 * 24 && source.length <= 2 * 1024 * 1024) {
     for (const candidate of findRecordSizeCandidates(source.subarray(16))) {
       if (candidate.stride > 16) stridePredictors.push({ ...candidate, phase: 16 });
     }
