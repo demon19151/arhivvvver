@@ -1,0 +1,86 @@
+openapi: 3.0.3
+info:
+  title: Архиватор — API решения команды
+  version: v1
+  description: HTTP API собственного самодостаточного архиватора.
+servers:
+  - url: "{baseUrl}"
+    variables:
+      baseUrl:
+        default: "http://localhost:3000"
+security:
+  - bearer: []
+paths:
+  /v1/health:
+    get:
+      summary: Проверка доступности
+      security: []
+      responses:
+        "200":
+          description: Сервис доступен
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+  /v1/info:
+    get:
+      summary: Информация о решении
+      security: []
+      responses:
+        "200":
+          description: Информация о версии
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/compress:
+    post:
+      summary: Сжать файл
+      parameters:
+        - name: X-Arena-File
+          in: header
+          required: false
+          schema: { type: string }
+        - name: X-Arena-Size
+          in: header
+          required: false
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Самодостаточный архив
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "4XX":
+          description: Ошибка обработки
+  /v1/decompress:
+    post:
+      summary: Распаковать архив
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Исходные байты
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "4XX":
+          description: Некорректный архив
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer

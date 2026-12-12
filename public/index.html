@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10182b">
+  <title>Свой архиватор</title>
+  <style>
+    :root { color-scheme: dark; --bg: #0b1020; --panel: #121b31; --line: #283653; --muted: #9eacc7; --text: #f4f7ff; --accent: #78e2c3; --blue: #809dff; --danger: #ff8e9b; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at 16% 0%, #1b3152 0, transparent 44%), radial-gradient(ellipse at 100% 28%, #1a2546 0, transparent 35%), var(--bg); color: var(--text); font: 16px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    main { width: min(100% - 32px, 1060px); margin: 0 auto; padding: 46px 0 56px; }
+    .topline { display: flex; justify-content: space-between; align-items: center; gap: 16px; color: var(--muted); font-size: 13px; }
+    .brand { display: flex; align-items: center; gap: 11px; color: var(--text); font-weight: 700; letter-spacing: .02em; }
+    .mark { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 11px; color: #082218; background: linear-gradient(135deg, var(--accent), #a3f3d6); font-size: 20px; }
+    .hero { padding: 55px 0 31px; max-width: 760px; }
+    .eyebrow { color: var(--accent); text-transform: uppercase; letter-spacing: .16em; font-size: 12px; font-weight: 800; }
+    h1 { margin: 12px 0 14px; font-size: clamp(36px, 6vw, 62px); line-height: 1.04; letter-spacing: -.045em; }
+    .hero p { max-width: 700px; color: var(--muted); font-size: 17px; margin: 0; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .card { background: linear-gradient(155deg, rgba(24, 36, 62, .96), rgba(15, 24, 43, .97)); border: 1px solid var(--line); border-radius: 20px; padding: 24px; box-shadow: 0 20px 60px #03071155; }
+    .card-head { display: flex; align-items: center; gap: 12px; margin-bottom: 7px; }
+    .icon { width: 40px; height: 40px; display: grid; place-items: center; color: var(--accent); background: #163a3a; border-radius: 13px; font-size: 20px; }
+    .icon.restore { color: #b5c5ff; background: #26315b; }
+    h2 { margin: 0; font-size: 20px; }
+    .hint { color: var(--muted); font-size: 14px; margin: 0 0 20px; }
+    .drop { position: relative; min-height: 152px; border: 1px dashed #405275; background: #0c1426aa; border-radius: 15px; display: grid; place-content: center; text-align: center; padding: 22px; transition: .18s ease; }
+    .drop:hover, .drop.drag { border-color: var(--accent); background: #142c32aa; }
+    .drop input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+    .drop strong { font-size: 15px; }
+    .drop span { margin-top: 5px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+    .actions { display: flex; gap: 10px; margin-top: 14px; }
+    button { border: 0; border-radius: 11px; padding: 12px 16px; color: #082218; background: linear-gradient(120deg, var(--accent), #a3f3d6); font: inherit; font-size: 14px; font-weight: 800; cursor: pointer; transition: transform .15s, opacity .15s; }
+    button:hover:not(:disabled) { transform: translateY(-1px); }
+    button:disabled { opacity: .5; cursor: wait; }
+    .status { min-height: 42px; margin-top: 13px; padding: 10px 12px; border: 1px solid transparent; border-radius: 10px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+    .status.ok { border-color: #24604e; background: #102d28; color: #a9efd8; }
+    .status.err { border-color: #713744; background: #341c29; color: #ffc0c8; }
+    .advanced { margin-top: 19px; padding: 17px 20px; display: flex; align-items: center; gap: 15px; border: 1px solid var(--line); border-radius: 15px; background: #10192cbb; }
+    .advanced label { white-space: nowrap; color: var(--muted); font-size: 13px; }
+    .advanced input, .filename input { width: 100%; min-width: 0; padding: 9px 11px; color: var(--text); background: #0a1120; border: 1px solid #334361; border-radius: 9px; font: inherit; font-size: 13px; }
+    .filename { margin-top: 13px; }
+    .filename label { display: block; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
+    .batch-note { margin: 10px 0 0; color: #8291ad; font-size: 12px; }
+    .foot { margin-top: 28px; display: flex; justify-content: space-between; gap: 18px; color: #8291ad; font-size: 12px; }
+    .foot a { color: #b6c5ff; text-decoration: none; }
+    @media (max-width: 720px) { main { padding-top: 24px; } .hero { padding: 40px 0 24px; } .grid { grid-template-columns: 1fr; } .advanced { align-items: flex-start; flex-direction: column; gap: 8px; } .advanced label { white-space: normal; } .foot { flex-direction: column; } }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="topline"><div class="brand"><span class="mark">⌁</span> СВОЙ АРХИВАТОР</div><span>Без потерь · самодостаточный архив</span></div>
+    <section class="hero">
+      <div class="eyebrow">Гибридное сжатие</div>
+      <h1>Меньше данных.<br>Те же байты.</h1>
+      <p>Загрузите файл, чтобы подобрать лучший из доступных способов сжатия. Архив можно распаковать на этом сервисе или через API арены.</p>
+    </section>
+
+    <section class="grid" aria-label="Операции с файлами">
+      <article class="card">
+        <div class="card-head"><div class="icon">↓</div><h2>Сжать файл</h2></div>
+        <p class="hint">Поддерживаются файлы разных типов, включая большие файлы.</p>
+        <div class="drop" id="compressDrop"><input id="compressFile" type="file" multiple aria-label="Выберите файлы для сжатия"><strong>Выберите файлы или перетащите их сюда</strong><span id="compressName">До 100 МиБ на файл</span></div>
+        <p class="batch-note">При выборе нескольких файлов скачается один общий архив.</p>
+        <div class="actions"><button id="compressButton" type="button" disabled>Сжать и скачать</button></div>
+        <div class="status" id="compressStatus" aria-live="polite">Архив содержит всё необходимое для распаковки.</div>
+      </article>
+
+      <article class="card">
+        <div class="card-head"><div class="icon restore">↑</div><h2>Распаковать</h2></div>
+        <p class="hint">Выберите один или несколько архивов .sarc, созданных этим архиватором.</p>
+        <div class="drop" id="decompressDrop"><input id="decompressFile" type="file" multiple aria-label="Выберите архивы для распаковки"><strong>Выберите архивы или перетащите их сюда</strong><span id="decompressName">Формат SARC, версия 1</span></div>
+        <p class="batch-note">Многофайловый архив автоматически распакуется на отдельные файлы.</p>
+        <div class="filename"><label for="outputName">Имя восстановленного файла (для одного архива)</label><input id="outputName" type="text" value="восстановленный-файл.bin" maxlength="180"></div>
+        <div class="actions"><button id="decompressButton" type="button" disabled>Распаковать и скачать</button></div>
+        <div class="status" id="decompressStatus" aria-live="polite">После распаковки проверяется контрольная сумма.</div>
+      </article>
+    </section>
+
+    <div class="advanced"><label for="token">Bearer-токен API (если задан на сервере)</label><input id="token" type="password" autocomplete="off" placeholder="Необязательно"></div>
+    <div class="foot"><span>API: <code>POST /v1/compress</code> · <code>POST /v1/decompress</code> · <code>GET /v1/health</code></span><a href="/README.md" target="_blank" rel="noreferrer">Описание алгоритма и запуск — в README.md</a></div>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const compressInput = $('compressFile');
+    const decompressInput = $('decompressFile');
+
+    function formatSize(bytes) {
+      if (bytes < 1024) return `${bytes} Б`;
+      const units = ['КиБ', 'МиБ', 'ГиБ'];
+      let value = bytes / 1024;
+      let index = 0;
+      while (value >= 1024 && index < units.length - 1) { value /= 1024; index++; }
+      return `${value.toFixed(value < 10 ? 2 : 1)} ${units[index]}`;
+    }
+
+    function setStatus(id, message, kind = '') {
+      const element = $(id);
+      element.textContent = message;
+      element.className = `status ${kind}`;
+    }
+
+    function describeFiles(input, nameId, emptyText) {
+      const files = Array.from(input.files || []);
+      if (!files.length) {
+        $(nameId).textContent = emptyText;
+        return;
+      }
+      const total = files.reduce((sum, file) => sum + file.size, 0);
+      if (files.length === 1) {
+        $(nameId).textContent = `${files[0].name} · ${formatSize(files[0].size)}`;
+        return;
+      }
+      const preview = files.slice(0, 2).map((file) => file.name).join(', ');
+      const suffix = files.length > 2 ? ` и ещё ${files.length - 2}` : '';
+      $(nameId).textContent = `${files.length} файлов · ${formatSize(total)} · ${preview}${suffix}`;
+    }
+
+    function wireDrop(dropId, input, nameId, emptyText) {
+      const drop = $(dropId);
+      for (const eventName of ['dragenter', 'dragover']) drop.addEventListener(eventName, (event) => { event.preventDefault(); drop.classList.add('drag'); });
+      for (const eventName of ['dragleave', 'drop']) drop.addEventListener(eventName, (event) => { event.preventDefault(); drop.classList.remove('drag'); });
+      drop.addEventListener('drop', (event) => {
+        const files = event.dataTransfer && event.dataTransfer.files;
+        if (!files || !files.length) return;
+        input.files = files;
+        input.dispatchEvent(new Event('change'));
+      });
+      input.addEventListener('change', () => {
+        describeFiles(input, nameId, emptyText);
+      });
+    }
+
+    function authHeaders() {
+      const token = $('token').value.trim();
+      return token ? { Authorization: `Bearer ${token}` } : {};
+    }
+
+    async function api(path, file) {
+      const response = await fetch(path, {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/octet-stream' },
+        body: file,
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const data = await response.json();
+          detail = data.error?.message || detail;
+        } catch {}
+        throw new Error(detail);
+      }
+      return response.blob();
+    }
+
+    async function sha256(blob) {
+      const bytes = await blob.arrayBuffer();
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    }
+
+    function download(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    }
+
+    const MULTI_MAGIC = new Uint8Array([0x53, 0x41, 0x52, 0x43, 0x53, 0x45, 0x54, 0x31]); // SARCSET1
+    const MULTI_VERSION = 1;
+    const MULTI_HEADER_SIZE = 20;
+    const MAX_BATCH_BYTES = 100 * 1024 * 1024;
+    const textEncoder = new TextEncoder();
+    const textDecoder = new TextDecoder('utf-8', { fatal: true });
+
+    function writeUint32(view, offset, value) {
+      view.setUint32(offset, value, true);
+    }
+
+    function safeDownloadName(name, fallback) {
+      const cleaned = name.replace(/[\\/\0\x00-\x1f\x7f?%*:|"<>]/g, '_').trim();
+      return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : fallback;
+    }
+
+    function buildMultiFileBundle(files) {
+      const names = files.map((file) => textEncoder.encode(file.name || 'файл.bin'));
+      const dataBytes = files.reduce((sum, file) => sum + file.size, 0);
+      const metadataBytes = names.reduce((sum, name) => sum + 8 + name.length, 0);
+      const totalSize = MULTI_HEADER_SIZE + metadataBytes + dataBytes;
+      if (dataBytes > MAX_BATCH_BYTES || totalSize > 0xffffffff) {
+        throw new Error(`Общий размер выбранных файлов не должен превышать ${formatSize(MAX_BATCH_BYTES)}.`);
+      }
+      const header = new Uint8Array(MULTI_HEADER_SIZE);
+      header.set(MULTI_MAGIC, 0);
+      header[8] = MULTI_VERSION;
+      new DataView(header.buffer).setUint32(12, files.length, true);
+      new DataView(header.buffer).setUint32(16, totalSize, true);
+      const parts = [header];
+      for (let i = 0; i < files.length; i++) {
+        const entry = new Uint8Array(8);
+        const view = new DataView(entry.buffer);
+        writeUint32(view, 0, names[i].length);
+        writeUint32(view, 4, files[i].size);
+        parts.push(entry, names[i], files[i]);
+      }
+      return new Blob(parts, { type: 'application/octet-stream' });
+    }
+
+    async function unpackMultiFileBundle(blob) {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      if (bytes.length < MULTI_HEADER_SIZE || !MULTI_MAGIC.every((value, index) => bytes[index] === value)) return null;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (bytes[8] !== MULTI_VERSION || bytes[9] !== 0 || bytes[10] !== 0 || bytes[11] !== 0) throw new Error('Неподдерживаемая версия многофайлового контейнера.');
+      const count = view.getUint32(12, true);
+      const declaredSize = view.getUint32(16, true);
+      if (count < 2 || count > 10000 || declaredSize !== bytes.length) throw new Error('Повреждённый многофайловый контейнер.');
+      const files = [];
+      let offset = MULTI_HEADER_SIZE;
+      let totalData = 0;
+      for (let index = 0; index < count; index++) {
+        if (offset + 8 > bytes.length) throw new Error('Обрезана таблица многофайлового контейнера.');
+        const nameLength = view.getUint32(offset, true);
+        const dataLength = view.getUint32(offset + 4, true);
+        offset += 8;
+        if (nameLength === 0 || nameLength > 4096 || offset + nameLength > bytes.length) throw new Error('Некорректное имя файла в контейнере.');
+        let name;
+        try {
+          name = textDecoder.decode(bytes.subarray(offset, offset + nameLength));
+        } catch {
+          throw new Error('Имя файла в контейнере не является корректным UTF-8.');
+        }
+        offset += nameLength;
+        if (!name || name.includes('\0') || offset + dataLength > bytes.length) throw new Error('Некорректная запись файла в контейнере.');
+        const data = bytes.slice(offset, offset + dataLength);
+        offset += dataLength;
+        totalData += dataLength;
+        files.push({ name: safeDownloadName(name, `файл-${index + 1}.bin`), blob: new Blob([data], { type: 'application/octet-stream' }) });
+      }
+      if (offset !== bytes.length || totalData > MAX_BATCH_BYTES) throw new Error('Размер контейнера не совпадает с его содержимым.');
+      return files;
+    }
+
+    wireDrop('compressDrop', compressInput, 'compressName', 'До 100 МиБ на файл');
+    wireDrop('decompressDrop', decompressInput, 'decompressName', 'Формат SARC, версия 1');
+    compressInput.addEventListener('change', () => { $('compressButton').disabled = !compressInput.files?.length; });
+    decompressInput.addEventListener('change', () => { $('decompressButton').disabled = !decompressInput.files?.length; });
+
+    $('compressButton').addEventListener('click', async () => {
+      const files = Array.from(compressInput.files || []);
+      if (!files.length) return;
+      const button = $('compressButton');
+      button.disabled = true;
+      button.textContent = 'Сжимаю…';
+      setStatus('compressStatus', `Подбираю способ сжатия: 0 из ${files.length}.`);
+      const started = performance.now();
+      try {
+        let sourceBytes = files.reduce((sum, file) => sum + file.size, 0);
+        let requestBody = files[0];
+        let outputName = `${files[0].name}.sarc`;
+        if (files.length > 1) {
+          setStatus('compressStatus', `Собираю один архив из ${files.length} файлов…`);
+          requestBody = buildMultiFileBundle(files);
+          outputName = `архив-${files.length}-файлов.sarc`;
+        }
+        setStatus('compressStatus', `Сжимаю ${files.length} ${files.length === 1 ? 'файл' : 'файла'}…`);
+        const archive = await api('/v1/compress', requestBody);
+        download(archive, outputName);
+        const archiveBytes = archive.size;
+        const ratio = archiveBytes ? (sourceBytes / archiveBytes).toFixed(3) : '—';
+        setStatus('compressStatus', `Готово: ${files.length} файлов → 1 архив · ${formatSize(sourceBytes)} → ${formatSize(archiveBytes)} · коэффициент ${ratio} · ${(performance.now() - started).toFixed(0)} мс`, 'ok');
+      } catch (error) {
+        setStatus('compressStatus', error.message, 'err');
+      } finally {
+        button.disabled = !compressInput.files?.length;
+        button.textContent = 'Сжать и скачать';
+      }
+    });
+
+    $('decompressButton').addEventListener('click', async () => {
+      const files = Array.from(decompressInput.files || []);
+      if (!files.length) return;
+      const button = $('decompressButton');
+      button.disabled = true;
+      button.textContent = 'Распаковываю…';
+      setStatus('decompressStatus', `Проверяю архив${files.length === 1 ? '' : 'ы'}: 0 из ${files.length}.`);
+      const started = performance.now();
+      let archiveBytes = 0;
+      let restoredBytes = 0;
+      const failures = [];
+      try {
+        for (const [index, file] of files.entries()) {
+          setStatus('decompressStatus', `Распаковываю ${index + 1} из ${files.length}: ${file.name}`);
+          try {
+            const output = await api('/v1/decompress', file);
+            archiveBytes += file.size;
+            const unpacked = await unpackMultiFileBundle(output);
+            if (unpacked) {
+              for (const [fileIndex, restored] of unpacked.entries()) {
+                download(restored.blob, restored.name || `файл-${fileIndex + 1}.bin`);
+                restoredBytes += restored.blob.size;
+              }
+            } else {
+              const archiveBase = file.name.replace(/\.sarc$/i, '') || `восстановленный-${index + 1}.bin`;
+              const customName = $('outputName').value.trim();
+              const name = files.length === 1 && customName ? customName : archiveBase;
+              download(output, name);
+              restoredBytes += output.size;
+            }
+          } catch (error) {
+            failures.push(`${file.name}: ${error.message}`);
+          }
+        }
+        const message = `Готово: ${files.length} архив${files.length === 1 ? '' : 'а'} · ${formatSize(archiveBytes)} → ${formatSize(restoredBytes)} · ${(performance.now() - started).toFixed(0)} мс`;
+        setStatus('decompressStatus', failures.length ? `${message}. Ошибки: ${failures.join('; ')}` : `${message} · контрольные суммы верны`, failures.length ? 'err' : 'ok');
+      } finally {
+        button.disabled = !decompressInput.files?.length;
+        button.textContent = 'Распаковать и скачать';
+      }
+    });
+  </script>
+</body>
+</html>

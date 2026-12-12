@@ -1,0 +1,13 @@
+{
+  "name": "svoi-arhivator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Самодостаточный гибридный архиватор с HTTP API и веб-интерфейсом",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}
