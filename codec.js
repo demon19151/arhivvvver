@@ -17,6 +17,7 @@ const CODEC_BROTLI_STRIDE = 3;
 const CODEC_BROTLI_SPARSE = 4;
 const CODEC_BLOCK_DICTIONARY = 5;
 const CODEC_LZH_STRIDE = 6;
+const CODEC_BROTLI_CHAIN = 7;
 const FLAG_BMP_DELTA = 1;
 const FLAG_BYTE_DELTA = 2;
 const FLAG_BYTE_XOR = 4;
@@ -111,7 +112,7 @@ function inspectArchive(archive) {
   if (archive[7] !== 0 || (archive[6] & ~KNOWN_FLAGS) !== 0) {
     throw new ArchiveError('В архиве указаны неизвестные параметры.');
   }
-  if (![CODEC_RAW, CODEC_BROTLI, CODEC_LZH, CODEC_BROTLI_STRIDE, CODEC_BROTLI_SPARSE, CODEC_BLOCK_DICTIONARY, CODEC_LZH_STRIDE].includes(archive[5])) {
+  if (![CODEC_RAW, CODEC_BROTLI, CODEC_LZH, CODEC_BROTLI_STRIDE, CODEC_BROTLI_SPARSE, CODEC_BLOCK_DICTIONARY, CODEC_LZH_STRIDE, CODEC_BROTLI_CHAIN].includes(archive[5])) {
     throw new ArchiveError('Неизвестный алгоритм архива.');
   }
   if (archive[6] && (archive[6] & (archive[6] - 1))) {
@@ -273,6 +274,44 @@ function applyStridePredictor(data, stride, mode, reverse, phase = 0) {
     throw new ArchiveError('Неизвестный режим stride-предиктора.');
   }
   return out;
+}
+
+function applyPredictorChain(data, first, second, reverse) {
+  return reverse
+    ? applyStridePredictor(applyStridePredictor(data, second.stride, second.mode, true, second.phase), first.stride, first.mode, true, first.phase)
+    : applyStridePredictor(applyStridePredictor(data, first.stride, first.mode, false, first.phase), second.stride, second.mode, false, second.phase);
+}
+
+function encodePredictorChain(first, second, compressed) {
+  const payload = Buffer.allocUnsafe(11 + compressed.length);
+  payload.writeUInt16LE(first.stride, 0);
+  payload[2] = first.mode;
+  payload.writeUInt16LE(first.phase, 3);
+  payload.writeUInt16LE(second.stride, 5);
+  payload[7] = second.mode;
+  payload.writeUInt16LE(second.phase, 8);
+  compressed.copy(payload, 11);
+  return payload;
+}
+
+function decodePredictorChain(payload, expectedSize) {
+  if (payload.length < 12) throw new ArchiveError('Обрезана таблица predictor-chain.');
+  const first = { stride: payload.readUInt16LE(0), mode: payload[2], phase: payload.readUInt16LE(3) };
+  const second = { stride: payload.readUInt16LE(5), mode: payload[7], phase: payload.readUInt16LE(8) };
+  for (const predictor of [first, second]) {
+    if (predictor.stride === 0 || predictor.stride >= expectedSize || predictor.phase >= predictor.stride
+      || predictor.mode < 0 || predictor.mode > 6 || (predictor.mode < 2 && predictor.phase !== 0)) {
+      throw new ArchiveError('Некорректные параметры predictor-chain.');
+    }
+  }
+  let intermediate;
+  try {
+    intermediate = brotliDecompressSync(payload.subarray(11), { maxOutputLength: expectedSize });
+  } catch {
+    throw new ArchiveError('Не удалось распаковать predictor-chain.');
+  }
+  if (intermediate.length !== expectedSize) throw new ArchiveError('Размер predictor-chain не совпадает с заголовком.');
+  return applyPredictorChain(intermediate, first, second, true);
 }
 
 function shannonEntropy(counts, total) {
@@ -1163,6 +1202,7 @@ function compressBuffer(input) {
     [zlibConstants.BROTLI_PARAM_LGWIN]: 24,
     [zlibConstants.BROTLI_PARAM_SIZE_HINT]: source.length,
   };
+  let directHighQualityTried = false;
 
   const rawEntropy = (() => {
     const counts = new Uint32Array(256);
@@ -1173,7 +1213,15 @@ function compressBuffer(input) {
     }
     return shannonEntropy(counts, samples);
   })();
+  // A dense byte histogram is a strong signal for incompressible input.  Keep
+  // the cutoff below the maximum so binary formats with a small amount of
+  // structure (for example WAV/SQLite) still get the quality-11 candidate;
+  // truly random data remains on the fast RAW path.
   const highEntropyInput = rawEntropy >= 7.9;
+  const isWaveData = source.length > 44
+    && source.toString('ascii', 0, 4) === 'RIFF'
+    && source.toString('ascii', 8, 12) === 'WAVE';
+  const shouldRunHighQuality = !isSparseFriendly(source);
 
   if (isSparseFriendly(source)) {
     {
@@ -1194,7 +1242,8 @@ function compressBuffer(input) {
   // the fast candidate has already shown useful structure.
   const hasRoomForHighQuality = !highEntropyInput && (bestLength + 32 < source.length * 0.99
     || (source.length < 256 * 1024 && bestLength + 32 < source.length * 0.999));
-  if (hasRoomForHighQuality && !isSparseFriendly(source)) {
+  if (hasRoomForHighQuality && shouldRunHighQuality && !isWaveData) {
+    directHighQualityTried = true;
     const highQuality = brotliCompressSync(source, {
       params: { ...qualityParams, [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
     });
@@ -1231,22 +1280,48 @@ function compressBuffer(input) {
     }
   }
 
-  const isWaveData = source.length > 44
-    && source.toString('ascii', 0, 4) === 'RIFF'
-    && source.toString('ascii', 8, 12) === 'WAVE';
   const stridePredictors = [
     ...(!highEntropyInput ? findStridePredictors(source) : []).map((candidate) => ({ ...candidate, phase: 0 })),
     ...(!highEntropyInput && !isWaveData ? findShuffleStrides(source) : []).map((candidate) => ({ ...candidate, phase: 0 })),
     ...(source.length <= 2 * 1024 * 1024 ? findRecordSizeCandidates(source) : []).map((candidate) => ({ ...candidate, phase: 0 })),
   ];
+  if (!highEntropyInput && source.length <= 512 * 1024) {
+    const recordWidths = stridePredictors.filter((candidate) => candidate.record).map((candidate) => candidate.stride);
+    for (const width of recordWidths) {
+      for (const stride of [width, width * 2]) {
+        if (stride > 256 || stride >= source.length) continue;
+        stridePredictors.push({ stride, mode: 3, phase: 0, improvement: 0.01, record: true });
+        stridePredictors.push({ stride, mode: 4, phase: 0, improvement: 0.01, record: true });
+      }
+    }
+  }
   if (!isWaveData && source.length > 4096 + 16 * 24 && source.length <= 2 * 1024 * 1024) {
     for (const candidate of findRecordSizeCandidates(source.subarray(16))) {
       if (candidate.stride > 16) stridePredictors.push({ ...candidate, phase: 16 });
     }
   }
+  const uniquePredictors = new Map();
   for (const predictor of stridePredictors) {
+    const key = `${predictor.stride}:${predictor.mode}:${predictor.phase || 0}`;
+    const previous = uniquePredictors.get(key);
+    if (!previous || predictor.improvement > previous.improvement) uniquePredictors.set(key, predictor);
+  }
+  const selectedPredictors = [...uniquePredictors.values()]
+    .sort((a, b) => b.improvement - a.improvement || a.stride - b.stride || (a.phase || 0) - (b.phase || 0));
+  const lzhPredictors = !highEntropyInput && source.length <= 512 * 1024
+    ? [...uniquePredictors.values()]
+      .filter((predictor) => [2, 5, 6].includes(predictor.mode))
+      .sort((a, b) => b.improvement - a.improvement)
+      .slice(0, 3)
+    : [];
+  const predictorsToTest = [...new Map([...selectedPredictors, ...lzhPredictors]
+    .map((predictor) => [`${predictor.stride}:${predictor.mode}:${predictor.phase || 0}`, predictor])).values()];
+
+  const predictorQ9Candidates = [];
+  for (const predictor of predictorsToTest) {
     const transformed = applyStridePredictor(source, predictor.stride, predictor.mode, false, predictor.phase || 0);
     const compressed = brotliCompressSync(transformed, { params: qualityParams });
+    predictorQ9Candidates.push({ predictor, length: compressed.length });
     // Keep predictor parameters outside the Brotli stream until it wins.
     const candidateLength = HEADER_SIZE + 5 + compressed.length;
     if (candidateLength < bestLength) {
@@ -1261,10 +1336,20 @@ function compressBuffer(input) {
     }
   }
 
-  for (const predictor of stridePredictors) {
-    if (![5, 6].includes(predictor.mode)) continue;
+  // Quality 10 is a useful middle ground for a single promising predictor.
+  // Testing it for every candidate costs almost as much as a full quality-11
+  // search, while the Q9 winner is usually enough to identify the right
+  // transform.  Keep the extra pass limited to files where predictor analysis
+  // is already bounded and the source is not a high-entropy fast-path input.
+  if (!highEntropyInput && source.length <= 2 * 1024 * 1024 && predictorQ9Candidates.length) {
+    const candidate = predictorQ9Candidates.reduce((bestCandidate, currentCandidate) => (
+      currentCandidate.length < bestCandidate.length ? currentCandidate : bestCandidate
+    ));
+    const predictor = candidate.predictor;
     const transformed = applyStridePredictor(source, predictor.stride, predictor.mode, false, predictor.phase || 0);
-    const compressed = brotliCompressSync(transformed, { params: qualityParams });
+    const compressed = brotliCompressSync(transformed, {
+      params: { ...qualityParams, [zlibConstants.BROTLI_PARAM_QUALITY]: 10 },
+    });
     const candidateLength = HEADER_SIZE + 5 + compressed.length;
     if (candidateLength < bestLength) {
       const payload = Buffer.allocUnsafe(5 + compressed.length);
@@ -1293,7 +1378,11 @@ function compressBuffer(input) {
     }
   }
 
-  if (bestRefinement && source.length <= 1024 * 1024) {
+  const shouldRefineWaveWinner = isWaveData && rawEntropy >= 7.0 && source.length <= 4 * 1024 * 1024;
+  const needsRefinement = bestRefinement
+    && !(bestRefinement.kind === 'direct' && bestRefinement.flags === 0 && directHighQualityTried)
+    && (bestRefinement.kind !== 'stride' || bestRefinement.predictor.mode >= 2 || isWaveData);
+  if (needsRefinement && (source.length <= 1024 * 1024 || shouldRefineWaveWinner)) {
     let transformed = source;
     let codec = CODEC_BROTLI;
     let flags = 0;
@@ -1331,11 +1420,7 @@ function compressBuffer(input) {
     }
   }
 
-  if (source.length <= 1024 * 1024 && stridePredictors.length) {
-    const lzhPredictors = stridePredictors
-      .filter((predictor) => [2, 5, 6].includes(predictor.mode))
-      .sort((a, b) => b.improvement - a.improvement)
-      .slice(0, 3);
+  if (lzhPredictors.length) {
     for (const predictor of lzhPredictors) {
       try {
         const transformed = applyStridePredictor(source, predictor.stride, predictor.mode, false, predictor.phase || 0);
@@ -1368,7 +1453,10 @@ function decompressBuffer(archiveInput) {
   }
 
   let output;
-  if (meta.codec === CODEC_LZH_STRIDE) {
+  if (meta.codec === CODEC_BROTLI_CHAIN) {
+    if (meta.flags !== 0) throw new ArchiveError('Недопустимые флаги predictor-chain.');
+    output = decodePredictorChain(meta.payload, meta.size);
+  } else if (meta.codec === CODEC_LZH_STRIDE) {
     if (meta.flags !== FLAG_STRIDE_PHASE || meta.payload.length < 5) throw new ArchiveError('Повреждены параметры LZ-Huffman stride-кодека.');
     const stride = meta.payload.readUInt16LE(0);
     const strideMode = meta.payload[2];
@@ -1466,4 +1554,5 @@ module.exports = {
   findRepeatedBlocks,
   encodeBlockDictionary,
   decodeBlockDictionary,
+  compressLzh,
 };

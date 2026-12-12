@@ -73,7 +73,7 @@ test('транспонирование повторяющихся бинарны
   }
   const archive = roundTrip(records);
   assert.ok(archive.length < records.length * 0.4, `Ожидалось сжатие колонковых записей: ${archive.length}/${records.length}`);
-  assert.ok([2, 3].includes(inspectArchive(archive).codec));
+  assert.ok([2, 3, 7].includes(inspectArchive(archive).codec));
 });
 
 test('stride-предиктор сохраняет произвольную соль перед таблицей записей', () => {
@@ -133,6 +133,31 @@ test('анализатор находит 32-байтовые записи по�
   const source = Buffer.concat([salt, body]);
   const archive = roundTrip(source);
   assert.ok(archive.length < source.length / 3, `Ожидалось сжатие записей после соли: ${archive.length}/${source.length}`);
+});
+
+test('двухступенчатый predictor-chain сохраняет байты и уменьшает размер записей', () => {
+  const records = Buffer.alloc(1024 * 32);
+  let state = 0x12345678;
+  const nextRandom = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state;
+  };
+  for (let index = 0; index < 1024; index++) {
+    const offset = index * 32;
+    records.writeUInt32LE(index, offset);
+    records.writeUInt32LE(nextRandom(), offset + 4);
+    records.writeUInt16LE(index % 17, offset + 8);
+    records.writeUInt16LE(index % 365, offset + 10);
+    records.writeUInt32LE(1700000000 + index * 60, offset + 12);
+    records.writeUInt32LE(nextRandom() % 1000000, offset + 16);
+    records[offset + 20] = nextRandom() % 6;
+    records[offset + 21] = nextRandom() % 4;
+    records.writeUInt16LE(nextRandom() % 4096, offset + 22);
+    records.writeUInt32LE(nextRandom(), offset + 24);
+    records.writeUInt32LE(index % 10000, offset + 28);
+  }
+  const archive = roundTrip(records);
+  assert.ok(archive.length < records.length * 0.4, `Ожидалось сжатие chain-записей: ${archive.length}/${records.length}`);
 });
 
 test('распаковщик сохраняет совместимость со старым форматом stride', () => {
