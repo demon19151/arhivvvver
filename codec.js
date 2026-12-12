@@ -19,7 +19,8 @@ const CODEC_BLOCK_DICTIONARY = 5;
 const FLAG_BMP_DELTA = 1;
 const FLAG_BYTE_DELTA = 2;
 const FLAG_BYTE_XOR = 4;
-const KNOWN_FLAGS = FLAG_BMP_DELTA | FLAG_BYTE_DELTA | FLAG_BYTE_XOR;
+const FLAG_STRIDE_PHASE = 8;
+const KNOWN_FLAGS = FLAG_BMP_DELTA | FLAG_BYTE_DELTA | FLAG_BYTE_XOR | FLAG_STRIDE_PHASE;
 const SHORT_RAW_MARKER = 0xff;
 const MAX_OUTPUT_SIZE = 100 * 1024 * 1024;
 // The LZ distance is stored in two bytes, so the representable window is
@@ -114,6 +115,9 @@ function inspectArchive(archive) {
   }
   if (archive[6] && (archive[6] & (archive[6] - 1))) {
     throw new ArchiveError('В архиве указано несколько несовместимых фильтров.');
+  }
+  if (archive[6] & FLAG_STRIDE_PHASE && archive[5] !== CODEC_BROTLI_STRIDE) {
+    throw new ArchiveError('Флаг stride-предиктора используется не с тем кодеком.');
   }
   const size = archive.readUInt32LE(8);
   if (size > MAX_OUTPUT_SIZE) throw new ArchiveError('Размер распаковки превышает допустимый.');
@@ -1196,7 +1200,7 @@ function compressBuffer(input) {
       payload[2] = predictor.mode;
       payload.writeUInt16LE(predictor.phase || 0, 3);
       compressed.copy(payload, 5);
-      best = makeArchive(source, CODEC_BROTLI_STRIDE, 0, payload, checksum);
+      best = makeArchive(source, CODEC_BROTLI_STRIDE, FLAG_STRIDE_PHASE, payload, checksum);
       bestLength = candidateLength;
     }
   }
@@ -1234,12 +1238,21 @@ function decompressBuffer(archiveInput) {
     let strideMode = 0;
     let stridePhase = 0;
     if (meta.codec === CODEC_BROTLI_STRIDE) {
-      if (meta.flags !== 0 || compressedPayload.length < 6) throw new ArchiveError('Повреждены параметры stride-предиктора.');
+      const hasPhase = (meta.flags & FLAG_STRIDE_PHASE) !== 0;
+      if ((meta.flags & ~FLAG_STRIDE_PHASE) !== 0 || compressedPayload.length < (hasPhase ? 6 : 4)) {
+        throw new ArchiveError('Повреждены параметры stride-предиктора.');
+      }
       stride = compressedPayload.readUInt16LE(0);
       strideMode = compressedPayload[2];
-      stridePhase = compressedPayload.readUInt16LE(3);
-      compressedPayload = compressedPayload.subarray(5);
-      if (stride === 0 || stride >= meta.size || stridePhase >= stride || strideMode > 4) throw new ArchiveError('Некорректные параметры stride-предиктора.');
+      if (hasPhase) {
+        stridePhase = compressedPayload.readUInt16LE(3);
+        compressedPayload = compressedPayload.subarray(5);
+      } else {
+        compressedPayload = compressedPayload.subarray(3);
+      }
+      if (stride === 0 || stride >= meta.size || stridePhase >= stride || strideMode > (hasPhase ? 4 : 2)) {
+        throw new ArchiveError('Некорректные параметры stride-предиктора.');
+      }
     }
     if (compressedPayload.length === 0) throw new ArchiveError('Пустой поток Brotli.');
     try {

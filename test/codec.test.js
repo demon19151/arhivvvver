@@ -6,7 +6,7 @@ const { randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { compressBuffer, decompressBuffer, inspectArchive } = require('../codec');
+const { compressBuffer, decompressBuffer, inspectArchive, applyStridePredictor } = require('../codec');
 
 function roundTrip(input) {
   const archive = compressBuffer(input);
@@ -91,6 +91,33 @@ test('stride-предиктор сохраняет произвольную со
   }
   const source = Buffer.concat([salt, body]);
   roundTrip(source);
+});
+
+test('распаковщик сохраняет совместимость со старым форматом stride', () => {
+  const zlib = require('node:zlib');
+  const source = Buffer.from('ABC'.repeat(4096));
+  const currentArchive = compressBuffer(source);
+  const transformed = applyStridePredictor(source, 3, 2, false);
+  const legacyCompressed = zlib.brotliCompressSync(transformed, {
+    params: {
+      [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
+      [zlib.constants.BROTLI_PARAM_LGWIN]: 10,
+    },
+  });
+  const payload = Buffer.allocUnsafe(3 + legacyCompressed.length);
+  payload.writeUInt16LE(3, 0);
+  payload[2] = 2;
+  legacyCompressed.copy(payload, 3);
+  const archive = Buffer.allocUnsafe(16 + payload.length);
+  archive.write('SARC', 0, 'ascii');
+  archive[4] = 1;
+  archive[5] = 3;
+  archive[6] = 0;
+  archive[7] = 0;
+  archive.writeUInt32LE(source.length, 8);
+  archive.writeUInt32LE(currentArchive.readUInt32LE(12), 12);
+  payload.copy(archive, 16);
+  assert.deepEqual(decompressBuffer(archive), source);
 });
 
 test('случайные байты остаются самодостаточным архивом', () => {
